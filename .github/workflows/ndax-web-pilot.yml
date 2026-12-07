@@ -66,7 +66,9 @@ jobs:
           sha256sum -c "$RUNNER_TEMP/keys.sha256"
           db=$(docker ps -q --filter label=com.docker.compose.project=ndax-web-pilot --filter label=com.docker.compose.service=postgres)
           test "$(docker exec "$db" psql -At -U rakazo -c 'SELECT marker FROM pilot_verify')" = 42
-          curl --fail --silent http://127.0.0.1:5173/ | grep -iq '<!doctype'
+          # An internal Docker network can suppress host port publishing.
+          web=$(docker ps -q --filter label=com.docker.compose.project=ndax-web-pilot --filter label=com.docker.compose.service=web)
+          docker exec "$web" node -e "fetch('http://127.0.0.1:5173/').then(async r => process.exit(r.ok && /<!doctype html/i.test(await r.text()) ? 0 : 1))"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ndax-web-pilot
