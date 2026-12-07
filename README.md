@@ -1,5 +1,7 @@
 # Rakazo
 
+**NDAX web pilot:** Use the [fork build, install, and upgrade guide](infra/ndax-pilot/README.md) for an NDAX-built offline release bundle. The general Rakazo installation instructions below use upstream releases.
+
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
 [![GitHub stars](https://img.shields.io/github/stars/elie222/rakazo?labelColor=black&style=for-the-badge&color=2563EB)](https://github.com/elie222/rakazo/stargazers)

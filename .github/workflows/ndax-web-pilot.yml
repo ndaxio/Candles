@@ -1,0 +1,72 @@
+name: NDAX web pilot
+on:
+  push:
+    branches: [ndax/web-pilot]
+  workflow_dispatch:
+    inputs:
+      previous_run:
+        description: Successful NDAX pilot run ID to upgrade from
+        required: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    if: github.repository == 'ndaxio/Candles'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Build Linux amd64 pilot from this commit
+        run: bash infra/ndax-pilot/build.sh "$GITHUB_SHA" "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pilot-candidate
+          path: ${{ runner.temp }}/release/
+          compression-level: 0
+          retention-days: 14
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: pilot-candidate
+          path: candidate
+      - if: inputs.previous_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.previous_run }}
+          name: ndax-web-pilot
+          path: previous
+      - name: Disable Docker registry access on the verification runner
+        run: |
+          sudo mkdir -p /etc/systemd/system/docker.service.d
+          printf '%s\n' '[Service]' 'Environment="HTTP_PROXY=http://127.0.0.1:1" "HTTPS_PROXY=http://127.0.0.1:1" "NO_PROXY="' | sudo tee /etc/systemd/system/docker.service.d/registry-offline.conf
+          sudo systemctl daemon-reload
+          sudo systemctl restart docker
+          if docker pull postgres:16-alpine; then exit 1; fi
+      - name: Install, exercise the upgrade path, and check persistent state
+        run: |
+          set -euo pipefail
+          release=candidate
+          if [[ -d previous ]]; then
+            release=previous
+            ! cmp -s previous/revision candidate/revision || exit 1
+          fi
+          state="$RUNNER_TEMP/pilot-state"
+          bash "$release/install.sh" "$state"
+          db=$(docker ps -q --filter label=com.docker.compose.project=ndax-web-pilot --filter label=com.docker.compose.service=postgres)
+          docker exec "$db" psql -v ON_ERROR_STOP=1 -U rakazo -c 'CREATE TABLE pilot_verify AS SELECT 42 AS marker'
+          sha256sum "$state/secrets.env" > "$RUNNER_TEMP/keys.sha256"
+          bash candidate/install.sh "$state"
+          cmp candidate/revision "$state/installed-revision"
+          sha256sum -c "$RUNNER_TEMP/keys.sha256"
+          db=$(docker ps -q --filter label=com.docker.compose.project=ndax-web-pilot --filter label=com.docker.compose.service=postgres)
+          test "$(docker exec "$db" psql -At -U rakazo -c 'SELECT marker FROM pilot_verify')" = 42
+          curl --fail --silent http://127.0.0.1:5173/ | grep -iq '<!doctype'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ndax-web-pilot
+          path: candidate/
+          compression-level: 0
