@@ -11,6 +11,21 @@ permissions:
   contents: read
   actions: read
 jobs:
+  baseline:
+    if: github.repository == 'ndaxio/Candles' && inputs.previous_run == ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 2
+      - name: Build prior commit for the offline upgrade
+        run: bash infra/ndax-pilot/build.sh HEAD^ "$RUNNER_TEMP/previous"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pilot-baseline
+          path: ${{ runner.temp }}/previous/
+          compression-level: 0
+          retention-days: 1
   build:
     if: github.repository == 'ndaxio/Candles'
     runs-on: ubuntu-24.04
@@ -25,13 +40,19 @@ jobs:
           compression-level: 0
           retention-days: 14
   verify:
-    needs: build
+    needs: [baseline, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.baseline.result == 'success' || (inputs.previous_run != '' && needs.baseline.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: pilot-candidate
           path: candidate
+      - if: inputs.previous_run == ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: pilot-baseline
+          path: previous
       - if: inputs.previous_run != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -51,13 +72,11 @@ jobs:
           NDAX_VERIFY_OFFLINE: "true"
         run: |
           set -euo pipefail
-          release=candidate
-          if [[ -d previous ]]; then
-            release=previous
-            ! cmp -s previous/revision candidate/revision || exit 1
-          fi
+          test -s previous/revision
+          test -s candidate/revision
+          ! cmp -s previous/revision candidate/revision || exit 1
           state="$RUNNER_TEMP/pilot-state"
-          bash "$release/install.sh" "$state"
+          bash previous/install.sh "$state"
           db=$(docker ps -q --filter label=com.docker.compose.project=ndax-web-pilot --filter label=com.docker.compose.service=postgres)
           docker exec "$db" psql -v ON_ERROR_STOP=1 -U rakazo -c 'CREATE TABLE pilot_verify AS SELECT 42 AS marker'
           sha256sum "$state/secrets.env" > "$RUNNER_TEMP/keys.sha256"
