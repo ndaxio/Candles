@@ -47,6 +47,8 @@ jobs:
           sudo systemctl restart docker
           if docker pull postgres:16-alpine; then exit 1; fi
       - name: Install, exercise the upgrade path, and check persistent state
+        env:
+          NDAX_VERIFY_OFFLINE: "true"
         run: |
           set -euo pipefail
           release=candidate
