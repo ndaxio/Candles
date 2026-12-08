@@ -59,7 +59,11 @@ def select(requested):
             raise ValueError("Expected exactly one available published pilot bundle")
         jobs = json.loads(api(f"actions/runs/{run_id}/jobs?per_page=100"))["jobs"]
         build, = [j for j in jobs if j["name"] == "build" and j["conclusion"] == "success"]
-        logs = api(f"actions/jobs/{build['id']}/logs")
+        # Build logs can contain ANSI colors. Capture them privately; emit only the parsed digest.
+        logs = subprocess.check_output(
+            ["gh", "api", "--allow-escape-sequences", f"repos/{REPO}/actions/jobs/{build['id']}/logs"],
+            text=True,
+        )
         # Read the final manifest checksum printed by build.sh in the independent build job.
         digest, = re.findall(r"(?m)^\S+Z ([0-9a-f]{64})  /home/runner/work/_temp/release/SHA256SUMS\r?$", logs)
         return {"run": run_id, "artifact": bundles[0]["id"], "revision": sha, "digest": digest}
