@@ -1,0 +1,101 @@
+name: ndax-web-pilot
+x-app: &app
+  image: ndax-local/candles:${NDAX_REVISION:?missing release revision}
+  pull_policy: never
+  init: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+x-env: &runtime
+  NODE_ENV: production
+  DATABASE_URL: postgres://rakazo_app:${POSTGRES_APP_PASSWORD:?}@postgres:5432/rakazo
+  DATA_DIR: /data
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?}
+  CONTENT_ENCRYPTION: "on"
+  SECRET_STORE: encrypted
+  SANDBOX_PROVIDER: none
+  CLOUD_AGENT_PROVIDER: none
+  WAKEUP_DRIVER: graphile
+  AGENT_RUNTIME: pi
+  WEB_ORIGIN: http://127.0.0.1:5173
+  API_URL: http://127.0.0.1:5173
+services:
+  postgres:
+    image: ndax-local/candles-postgres:${NDAX_REVISION:?}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rakazo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: rakazo
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -U, rakazo, -d, rakazo]
+      interval: 5s
+      retries: 24
+  migrate:
+    <<: *app
+    working_dir: /app/apps/api
+    command: [pnpm, "db:deploy"]
+    environment:
+      DATABASE_URL: postgres://rakazo_app:${POSTGRES_APP_PASSWORD:?}@postgres:5432/rakazo
+      DATABASE_MIGRATION_URL: postgres://rakazo:${POSTGRES_PASSWORD:?}@postgres:5432/rakazo
+    depends_on:
+      postgres: {condition: service_healthy}
+  api:
+    <<: *app
+    restart: unless-stopped
+    working_dir: /app/apps/api
+    command: [node, dist/index.js]
+    volumes: [appdata:/data]
+    environment:
+      <<: *runtime
+      API_HOST: 0.0.0.0
+      BETTER_AUTH_URL: http://127.0.0.1:5173
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?}
+      SCREEN_PROXY_SECRET: ${SCREEN_PROXY_SECRET:?}
+      SIGNUPS_ENABLED: "false"
+      RAKAZO_FIRST_ACCOUNT_SETUP: "true"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3100/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      retries: 36
+  worker:
+    <<: *app
+    restart: unless-stopped
+    working_dir: /app/apps/worker
+    command: [node, dist/index.js]
+    environment: *runtime
+    volumes: [appdata:/data]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, node, dist/health-check.js]
+      interval: 10s
+      retries: 18
+  web:
+    <<: *app
+    restart: unless-stopped
+    working_dir: /app/apps/web
+    command: [node_modules/.bin/vite, preview, --host, 0.0.0.0, --port, "5173"]
+    environment:
+      NODE_ENV: production
+      RAYON_NUM_THREADS: "4"
+      API_PROXY_TARGET: http://api:3100
+      SCREEN_PROXY_SECRET: ${SCREEN_PROXY_SECRET:?}
+    ports: ["127.0.0.1:5173:5173"]
+    volumes: [webassets:/app/apps/web/asset-archive]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:5173/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      retries: 36
+volumes:
+  pgdata: {}
+  appdata: {}
+  webassets: {}
+networks:
+  default:
+    internal: ${NDAX_VERIFY_OFFLINE:-false}
