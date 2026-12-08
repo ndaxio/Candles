@@ -12,14 +12,51 @@ permissions:
   actions: read
 jobs:
   baseline:
-    if: github.repository == 'ndaxio/Candles' && inputs.previous_run == ''
+    if: github.repository == 'ndaxio/Candles' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ndax/web-pilot')
     runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.baseline.outputs.revision }}
+      digest: ${{ steps.baseline.outputs.digest }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          fetch-depth: 2
-      - name: Build prior commit for the offline upgrade
-        run: bash infra/ndax-pilot/build.sh HEAD^ "$RUNNER_TEMP/previous"
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify previous workflow run, revision, and build record
+        id: prior
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_RUN: ${{ inputs.previous_run }}
+        run: python3 infra/ndax-pilot/previous-release.py "$PREVIOUS_RUN"
+      - if: steps.prior.outputs.run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.prior.outputs.run }}
+          artifact-ids: ${{ steps.prior.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/previous/
+      - name: Authenticate baseline contents before passing them to the test
+        id: baseline
+        env:
+          REVISION: ${{ steps.prior.outputs.revision }}
+          DIGEST: ${{ steps.prior.outputs.digest }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/previous"
+          if [[ -z "$REVISION" ]]; then
+            # The first merge to main can have the pilot files only in its second parent.
+            for parent in $(git show -s --format=%P HEAD); do
+              if git cat-file -e "$parent:infra/ndax-pilot/install.sh"; then REVISION=$parent; break; fi
+            done
+            bash infra/ndax-pilot/build.sh "${REVISION:?no pilot-capable parent}" "$dir"
+            DIGEST=$(sha256sum "$dir/SHA256SUMS" | cut -d' ' -f1)
+          fi
+          bash infra/ndax-pilot/verify-bundle.sh "$dir" "$DIGEST" "$REVISION"
+          for file in install.sh compose.yml; do
+            git show "$REVISION:infra/ndax-pilot/$file" | cmp - "$dir/$file"
+          done
+          printf 'revision=%s\ndigest=%s\n' "$REVISION" "$DIGEST" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pilot-baseline
@@ -27,13 +64,20 @@ jobs:
           compression-level: 0
           retention-days: 1
   build:
-    if: github.repository == 'ndaxio/Candles'
+    if: github.repository == 'ndaxio/Candles' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ndax/web-pilot')
     runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Build Linux amd64 pilot from this commit
-        run: bash infra/ndax-pilot/build.sh "$GITHUB_SHA" "$RUNNER_TEMP/release"
+        id: build
+        run: |
+          bash infra/ndax-pilot/build.sh "$GITHUB_SHA" "$RUNNER_TEMP/release"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/release/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: upload
         with:
           name: pilot-candidate
           path: ${{ runner.temp }}/release/
@@ -41,25 +85,28 @@ jobs:
           retention-days: 14
   verify:
     needs: [baseline, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.baseline.result == 'success' || (inputs.previous_run != '' && needs.baseline.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: pilot-candidate
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
           path: candidate
-      - if: inputs.previous_run == ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: pilot-baseline
           path: previous
-      - if: inputs.previous_run != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.previous_run }}
-          name: ndax-web-pilot
-          path: previous
+      - name: Verify both release bundles before executing installers
+        env:
+          BASE_REVISION: ${{ needs.baseline.outputs.revision }}
+          BASE_DIGEST: ${{ needs.baseline.outputs.digest }}
+          CANDIDATE_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          bash infra/ndax-pilot/verify-bundle.sh previous "$BASE_DIGEST" "$BASE_REVISION"
+          bash infra/ndax-pilot/verify-bundle.sh candidate "$CANDIDATE_DIGEST" "$GITHUB_SHA"
       - name: Disable Docker registry access on the verification runner
         run: |
           sudo mkdir -p /etc/systemd/system/docker.service.d
@@ -88,6 +135,22 @@ jobs:
           # An internal Docker network can suppress host port publishing.
           web=$(docker ps -q --filter label=com.docker.compose.project=ndax-web-pilot --filter label=com.docker.compose.service=web)
           docker exec "$web" node -e "fetch('http://127.0.0.1:5173/').then(async r => process.exit(r.ok && /<!doctype html/i.test(await r.text()) ? 0 : 1))"
+  publish:
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: candidate
+      - name: Verify original build on the clean publishing runner
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: bash infra/ndax-pilot/verify-bundle.sh candidate "$DIGEST" "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ndax-web-pilot

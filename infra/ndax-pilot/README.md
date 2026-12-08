@@ -2,7 +2,9 @@
 
 The NDAX workflow builds Linux amd64 API, worker, and web services from the selected fork commit. Its bundle includes digest-pinned PostgreSQL 16. The build needs public Node, Debian, npm and PostgreSQL dependencies. The installer only loads the two bundled images. Updates use the same installer and persistent Docker volumes. One pilot per Linux Docker host is supported.
 
-Run **NDAX web pilot** in the fork's Actions tab. For subsequent releases, provide the previous successful run ID to verify an upgrade from the deployed release. Without a previous run the job verifies a clean install of the parent commit and an upgrade to the selected commit. The verification runner disables Docker registry access before either install. Only a passing job produces the artifact named `ndax-web-pilot`.
+Run **NDAX web pilot** on `main` or `ndax/web-pilot`. Supply the previous successful run ID to test the deployed release. By default the workflow selects a recent successful ancestor release with an available artifact, or builds a pilot-capable parent when none is available. Explicit run IDs must pass verification.
+
+The baseline job checks the prior run's repository, workflow, event, branch, result, and commit ancestry. It verifies the published bundle against the checksum recorded by that run's build job and compares the installer and Compose file with Git at that revision. The test runner installs both bundles with registry access blocked. After that test passes, a separate publishing runner downloads the original candidate by artifact ID, verifies the build job's checksum, and publishes `ndax-web-pilot`.
 
 Download that artifact from the approved NDAX run and extract it on a dedicated Linux amd64 host with Docker Engine, Compose v2 with `--wait`, Bash, OpenSSL, flock and GNU coreutils. Compare the SHA-256 of `SHA256SUMS` to the value in the NDAX build log, then verify the files **before** running the installer.
 
